@@ -1,0 +1,119 @@
+version: "1"
+
+package:
+  id: uos.app.pyracerz
+  name: pyracerz
+  version: 0.2.0.1
+  kind: app
+  description: |
+    pyRacerz is a multiplayer top view 2D racing game.
+    It features multiplayer (on the same computer), tournaments, high scores,
+    replays, 6 tracks (really 12, each track can be used Normal or Reverse),
+    cars, a basic robot player, different levels of difficulty, and a music
+    player (it can play the .ogg files located in the musics directory).
+
+command:
+  - /opt/apps/uos.app.pyracerz/files/bin/pyracerz
+
+base: org.deepin.base/25.2.2
+
+buildext:
+  apt:
+    build_depends:
+      - patch
+      - fonts-radisnoir
+    depends:
+      - python3-pygame
+
+sources:
+  - kind: archive
+    url: https://share.cicd.getdeepin.org/ziggy-pool/linyaps-apps-packaging-CI/25M8.top500-init.stage-1.sysRepo/pyracerz_0.2+dfsg.orig.tar.xz
+    digest: 75ade0d70d912dcc36ecd66061b19d0c2583d9c93665ae7a055d569b7a23baff
+  - kind: archive
+    url: https://share.cicd.getdeepin.org/ziggy-pool/linyaps-apps-packaging-CI/25M8.top500-init.stage-1.sysRepo/pyracerz_0.2+dfsg-4.debian.tar.xz
+    digest: f170f3f5d1d5eaeaf2a46c111a2672cfb2375191bbb82a99e36ca1ef3c872746
+
+build: |
+  set -e
+
+  SRC=/project/linglong/sources/pyracerz_0.2+dfsg.orig.tar.xz/pyRacerz-0.2
+  DEB=/project/linglong/sources/pyracerz_0.2+dfsg-4.debian.tar.xz/debian
+
+  cd "$SRC"
+
+  # Apply the Debian patch series in order (converts Python2 source to Python3
+  # and fixes data paths).
+  for p in pyRacerz car menu misc replay track game fix-100-cpu python3 font-replacement python3.13; do
+    patch -p1 -f < "$DEB/patches/$p.patch"
+  done
+
+  # linyaps does not overlay app files under files/usr onto /usr and runtime
+  # apt depends ignore /usr/share content clause. Repoint the game's hardcoded
+  # /usr/share/games/pyracerz data paths to the app-owned share dir, and the
+  # /var/games score file to a writable per-user location.
+  sed -i '0,/^import hashlib$/s//import hashlib\n_appid = os.environ.get("LINGLONG_APPID", "uos.app.pyracerz")\nDATADIR = "\/opt\/apps\/" + _appid + "\/files\/share\/games\/pyracerz"\nCONFIGFILE = os.path.join(os.path.expanduser("~"), ".pyracerz", "pyracerz.conf")\nFONTFILE = "\/opt\/apps\/" + _appid + "\/files\/share\/fonts\/opentype\/radisnoir\/RadisSans-medium.otf"/' modules/misc.py
+  sed -i 's|"/usr/share/fonts/opentype/radisnoir/RadisSans-medium.otf"|FONTFILE|g' modules/misc.py
+  sed -i 's|"/usr/share/games/pyracerz/|DATADIR + "/|g' modules/misc.py
+  sed -i 's|"/var/games/pyracerz/pyracerz.conf"|CONFIGFILE|g' modules/misc.py
+
+  sed -i '0,/^import os$/s//import os\n_py_appdir = "\/opt\/apps\/" + os.environ.get("LINGLONG_APPID", "uos.app.pyracerz") + "\/files\/share\/games\/pyracerz"/' pyRacerz.py
+  sed -i 's|"/usr/share/games/pyracerz/|_py_appdir + "/|g' pyRacerz.py
+
+  for f in modules/car.py modules/game.py modules/menu.py modules/replay.py modules/track.py; do
+    sed -i 's|"/usr/share/games/pyracerz/|misc.DATADIR + "/|g' "$f"
+  done
+  sed -i 's|"/var/games/pyracerz/pyracerz.conf"|misc.CONFIGFILE|g' modules/menu.py
+
+  # Sanity check: no hardcoded system paths should remain.
+  if grep -rq '/usr/share/games/pyracerz\|/var/games/pyracerz' . --include=*.py; then
+    echo "ERROR: leftover hardcoded paths"
+    exit 1
+  fi
+
+  DATA="$PREFIX/share/games/pyracerz"
+
+  # Install all game data plus the font (radisnoir /usr/share content is not
+  # carried into the layer by linyaps, so bundle the .otf into the app).
+  mkdir -p "$DATA" "$PREFIX/share/fonts/opentype/radisnoir"
+  cp -a credits modules replays sounds sprites tracks "$DATA/"
+  mkdir -p "$DATA/musics"
+  cp .pyRacerz.conf "$DATA/pyracerz.conf"
+  cp pyRacerz.py "$DATA/pyRacerz.py"
+  cp /usr/share/fonts/opentype/radisnoir/RadisSans-medium.otf \
+     "$PREFIX/share/fonts/opentype/radisnoir/RadisSans-medium.otf"
+
+  # linyaps carries Debian alternatives symlinks into the layer as broken links
+  # (they point to /etc/alternatives which is not bundled); numpy needs a
+  # working libblas.so.3/liblapack.so.3. Provide correct copies in a private
+  # dir that the apt merge does not touch, and put it first on LD_LIBRARY_PATH.
+  mkdir -p "$PREFIX/lib/blas-fix"
+  ln -sf ../x86_64-linux-gnu/blas/libblas.so.3.11.0 "$PREFIX/lib/blas-fix/libblas.so.3"
+  ln -sf ../x86_64-linux-gnu/lapack/liblapack.so.3.11.0 "$PREFIX/lib/blas-fix/liblapack.so.3"
+
+  mkdir -p "$PREFIX/bin"
+  cat > "$PREFIX/bin/pyracerz" <<'LAUNCHER'
+  #!/bin/sh
+  set -e
+  APP=/opt/apps/uos.app.pyracerz/files
+
+  # linyaps bundles runtime Python modules and native libs under $APP/lib,
+  # which the base interpreter/dynamic loader does not search by default.
+  export PYTHONPATH="$APP/lib/python3/dist-packages${PYTHONPATH:+:$PYTHONPATH}"
+  export LD_LIBRARY_PATH="$APP/lib/blas-fix:$APP/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+  # In headless/container runtimes SDL2 audio init can block forever (no
+  # usable sound device), which would prevent the X window from appearing and
+  # fail the smoke test. Disable audio via the dummy driver; video still uses
+  # the real display driver so a window is created.
+  export SDL_AUDIODRIVER=dummy
+
+  # Seed the per-user score/config file if missing.
+  if [ ! -f "$HOME/.pyracerz/pyracerz.conf" ]; then
+    mkdir -p "$HOME/.pyracerz" 2>/dev/null || true
+    cp "$APP/share/games/pyracerz/pyracerz.conf" "$HOME/.pyracerz/pyracerz.conf" 2>/dev/null || true
+  fi
+
+  cd "$HOME"
+  exec /usr/bin/python3 "$APP/share/games/pyracerz/pyRacerz.py" "$@"
+  LAUNCHER
+  chmod +x "$PREFIX/bin/pyracerz"
